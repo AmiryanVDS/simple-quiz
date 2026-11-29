@@ -10,7 +10,7 @@ SPORT_ORGANIZERS = {
     "футбольный квиз удар головой",
     "проспорт",
 }
-SPORT_CHANNELS = {"simple_quiz", "quizplusmsk", "quizpubrangers"}
+SPORT_CHANNELS = {"simple_quiz", "quizplusmsk", "quizpubrangers", "everest_quiz"}
 
 SPORT_TITLE = re.compile(
     r"\b(?:спорт\w*|футбол\w*|хокке\w*|баскетбол\w*|волейбол\w*|"
