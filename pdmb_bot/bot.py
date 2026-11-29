@@ -611,6 +611,7 @@ def unpolled_weekly_events(
         (item.get("event_date"), item.get("time"), item.get("name"))
         for poll in state.get("polls", {}).values()
         if poll.get("chat_id") == chat_id
+        and poll.get("scope", "weekly") == "weekly"
         for item in poll.get("events", {}).values()
         if isinstance(item, dict)
     }
@@ -671,6 +672,7 @@ async def send_weekly_poll(
         state.setdefault("polls", {})[sent_poll.poll.id] = {
             "chat_id": chat_id,
             "message_id": sent_poll.message_id,
+            "scope": "weekly",
             "week_start": week_start.isoformat(),
             "week_end": week_end.isoformat(),
             "part_number": part_number,
@@ -690,6 +692,116 @@ async def send_weekly_poll(
 
     logging.info(
         "Опрос по посещению отправлен в чат %s: %s событий",
+        chat_id,
+        len(selected_events),
+    )
+    return True
+
+
+def all_schedule_events(
+    events: list[dict],
+    now: datetime | None = None,
+) -> list[dict]:
+    """Все ещё не начавшиеся квизы из текущего расписания, без недельного лимита."""
+    now = now or datetime.now(MOSCOW_TZ)
+    result = []
+
+    for event in events:
+        event_date = event.get("event_date")
+        if event_date is None or event_date < now.date():
+            continue
+
+        if event_date == now.date():
+            raw_time = event.get("time") or ""
+            try:
+                hour, minute = (int(part) for part in raw_time.split(":", 1))
+                if (hour, minute) <= (now.hour, now.minute):
+                    continue
+            except (TypeError, ValueError):
+                pass
+
+        result.append(event)
+
+    return sorted(
+        result,
+        key=lambda event: (
+            event["event_date"],
+            event.get("time", "23:59"),
+            event["name"],
+        ),
+    )
+
+
+async def send_all_schedule_poll(
+    events: list[dict],
+    chat_id: int = CHAT_ID,
+) -> bool:
+    """Ручной опрос по всем актуальным квизам в расписании."""
+    selected_events = all_schedule_events(events)
+    if not selected_events:
+        logging.info("В актуальном расписании нет будущих квизов для общего опроса")
+        return False
+
+    period_start = min(event["event_date"] for event in selected_events)
+    period_end = max(event["event_date"] for event in selected_events)
+
+    # Telegram допускает максимум 12 вариантов.
+    # Оставляем одно место для варианта отказа.
+    chunks = [
+        selected_events[index:index + 11]
+        for index in range(0, len(selected_events), 11)
+    ]
+    total_parts = len(chunks)
+
+    for part_number, chunk in enumerate(chunks, start=1):
+        option_texts = [poll_option_text(event) for event in chunk]
+        option_texts.append(
+            "❌ Не иду никуда"
+            if total_parts == 1
+            else "❌ Ничего из этой части"
+        )
+
+        question = "⚽ Кто куда идёт? Все квизы из расписания"
+        if total_parts > 1:
+            question += f" — часть {part_number}/{total_parts}"
+
+        sent_poll = await bot.send_poll(
+            chat_id=chat_id,
+            question=question,
+            options=[InputPollOption(text=text) for text in option_texts],
+            is_anonymous=False,
+            allows_multiple_answers=True,
+            allow_adding_options=True,
+        )
+
+        if sent_poll.poll is None:
+            raise RuntimeError("Telegram вернул сообщение без poll")
+
+        state = load_poll_state()
+        state.setdefault("polls", {})[sent_poll.poll.id] = {
+            "chat_id": chat_id,
+            "message_id": sent_poll.message_id,
+            "scope": "all_schedule",
+            # Эти поля оставляем для совместимости со старыми функциями.
+            "week_start": period_start.isoformat(),
+            "week_end": period_end.isoformat(),
+            "part_number": part_number,
+            "total_parts": total_parts,
+            "options": option_texts,
+            "events": {
+                str(index): {
+                    "event_date": event["event_date"].isoformat(),
+                    "name": event["name"],
+                    "time": event["time"],
+                }
+                for index, event in enumerate(chunk)
+            },
+            "answers": {},
+        }
+        save_poll_state(state)
+
+    logging.info(
+        "Ручной опрос по всему расписанию отправлен в чат %s: %s событий",
         chat_id,
         len(selected_events),
     )
@@ -834,7 +946,8 @@ async def handle_start(message: types.Message) -> None:
         "Бот показывает расписание спортивных квизов и открывает командный "
         "тренажёр.\n\n"
         "/training — открыть тренажёр\n"
-        "/schedule — получить расписание",
+        "/schedule — получить расписание\n"
+        "/allpoll — опрос по всем квизам из расписания",
         reply_markup=await training_keyboard(private=True),
     )
 
@@ -999,6 +1112,25 @@ async def handle_schedule(message: types.Message) -> None:
     )
 
 
+@dispatcher.message(Command("allpoll", "poll"))
+async def handle_allpoll(message: types.Message) -> None:
+    try:
+        events = await asyncio.to_thread(fetch_quiz_events)
+        created = await send_all_schedule_poll(events, chat_id=message.chat.id)
+        if created:
+            try:
+                await message.delete()
+            except Exception:
+                logging.exception(
+                    "Общий опрос создан, но не удалось удалить команду /allpoll."
+                )
+        else:
+            await message.answer("ℹ️ В актуальном расписании нет будущих квизов.")
+    except Exception:
+        logging.exception("Не удалось создать общий опрос по расписанию")
+        await message.answer("❌ Не удалось создать общий опрос по расписанию.")
+
+
 @dispatcher.message(Command("weekpoll"))
 async def handle_weekpoll(message: types.Message) -> None:
     try:
@@ -1078,6 +1210,7 @@ async def on_startup() -> None:
         [
             types.BotCommand(command="training", description="Открыть командный тренажёр"),
             types.BotCommand(command="schedule", description="Показать расписание квизов"),
+            types.BotCommand(command="allpoll", description="Опрос по всем квизам из расписания"),
             types.BotCommand(command="weekpoll", description="Создать опрос до следующего понедельника"),
             types.BotCommand(command="help", description="Справка"),
         ]
