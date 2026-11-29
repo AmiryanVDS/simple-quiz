@@ -79,8 +79,11 @@ def build_game_day_reminder(
                 continue
 
             event_clock = _event_clock(poll, option_id, option_text)
-            if current_time is not None and event_clock is not None and event_clock <= current_time:
-                continue
+            if current_time is not None:
+                # Без точного времени нельзя гарантировать, что напоминание
+                # не придёт уже после начала квиза.
+                if event_clock is None or event_clock <= current_time:
+                    continue
 
             games[option_text] = max(games.get(option_text, 0), message_id)
 
