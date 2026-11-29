@@ -961,7 +961,8 @@ async def handle_help(message: types.Message) -> None:
         "Бот показывает расписание спортивных квизов и открывает командный "
         "тренажёр.\n\n"
         "/training — открыть тренажёр\n"
-        "/schedule — получить расписание",
+        "/schedule — получить расписание\n"
+        "/allpoll — опрос по всем квизам из расписания",
         reply_markup=await training_keyboard(private=True),
     )
 
