@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Check PDMB and TCP port 3101
+      - name: Check PDMB and prepare encrypted configuration transfer
         env:
           SERVER_HOST: 89.124.83.34
           SERVER_PORT: ${{ vars.SERVER_PORT }}
@@ -27,7 +27,9 @@ jobs:
           printf '%s\n' "$SERVER_SSH_KEY" > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
           ssh-keyscan -T 10 -p "$SERVER_PORT" -H "$SERVER_HOST" >> ~/.ssh/known_hosts
-          ssh -o BatchMode=yes -o ConnectTimeout=15 -p "$SERVER_PORT" "$SERVER_USER@$SERVER_HOST" 'bash -se' <<'REMOTE'
+          printf 'AI_DETAIL_NEW_SSH_PORT=%s\n' "$SERVER_PORT"
+          ssh -o BatchMode=yes -o ConnectTimeout=15 -p "$SERVER_PORT" "$SERVER_USER@$SERVER_HOST" \
+            'if [ "$(id -u)" -eq 0 ]; then exec bash -se; else exec sudo -n bash -se; fi' <<'REMOTE'
           systemctl show pdmb-bot.service -p ActiveState -p SubState -p MainPID
           listeners=$(ss -H -ltn 'sport = :3101')
           if [ -n "$listeners" ]; then
@@ -37,4 +39,17 @@ jobs:
           fi
           echo "No TCP listeners on port 3101 (IPv4 or IPv6)."
           systemctl is-active --quiet pdmb-bot.service
+          stage=/run/ai-detail-telegram-migration
+          umask 077
+          install -d -m 700 "$stage"
+          if [ ! -s "$stage/transport.key" ] || [ ! -s "$stage/transport.crt" ]; then
+            openssl req -new -x509 -newkey rsa:3072 -nodes -days 1 \
+              -subj '/CN=AI Detail Telegram relay configuration transfer' \
+              -keyout "$stage/transport.key" -out "$stage/transport.crt" 2>/dev/null
+          fi
+          printf 'AI_DETAIL_TRANSPORT_CERT='
+          openssl x509 -in "$stage/transport.crt" -outform DER | base64 -w0
+          printf '\n'
+          printf 'AI_DETAIL_NEW_SSH_KEY='
+          awk 'NR == 1 {print $1, $2}' /etc/ssh/ssh_host_ed25519_key.pub
           REMOTE
