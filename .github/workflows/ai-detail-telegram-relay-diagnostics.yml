@@ -1,0 +1,41 @@
+name: Diagnose AI Detail Telegram relay after scheduled publication
+
+on:
+  push:
+    branches:
+      - codex/telegram-migration-preflight
+    paths:
+      - .github/workflows/ai-detail-telegram-relay-diagnostics.yml
+
+permissions: {}
+
+jobs:
+  inspect-relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Read AI Detail relay status and publication-window logs
+        env:
+          SERVER_HOST: 89.124.83.34
+          SERVER_PORT: ${{ vars.SERVER_PORT }}
+          SERVER_USER: ${{ vars.SERVER_USER }}
+          SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SERVER_SSH_KEY" > ~/.ssh/id_ed25519
+          [ "$SERVER_PORT" = 22 ]
+          printf '%s\n' '89.124.83.34 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJZGpPRtGANcBxfZIcyVt0JbPEdYOvZemy96Wtfg0GvI' > ~/.ssh/known_hosts
+          ssh -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 \
+            -p "$SERVER_PORT" "$SERVER_USER@$SERVER_HOST" 'bash -se' <<'REMOTE'
+          set -o pipefail
+          systemctl show ai-detail-telegram-relay.service pdmb-bot.service \
+            -p Id -p ActiveState -p SubState -p MainPID -p ActiveEnterTimestamp
+          sha256sum /opt/ai-detail-telegram-relay/telegram-relay.py | awk '{print "live_source_sha256=" $1}'
+          curl -fsS --noproxy '*' --max-time 8 -o /dev/null \
+            -w 'relay_health_http=%{http_code}\n' http://127.0.0.1:3101/health
+          journalctl -u ai-detail-telegram-relay.service --since "2026-12-06 14:56:00 UTC" \
+            --no-pager -o short-iso -n 400 |
+            awk '/POST \/channel|relay error:|polling HTTP error:| Telegram polling enabled| Telegram relay listening/ {print}'
+          REMOTE
