@@ -1,0 +1,40 @@
+name: Inspect target VPS for Telegram relay
+
+on:
+  push:
+    branches:
+      - codex/telegram-migration-preflight
+    paths:
+      - .github/workflows/telegram-migration-preflight.yml
+
+permissions: {}
+
+jobs:
+  preflight:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check PDMB and TCP port 3101
+        env:
+          SERVER_HOST: 89.124.83.34
+          SERVER_PORT: ${{ vars.SERVER_PORT }}
+          SERVER_USER: ${{ vars.SERVER_USER }}
+          SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$SERVER_PORT" && test -n "$SERVER_USER" && test -n "$SERVER_SSH_KEY"
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SERVER_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -T 10 -p "$SERVER_PORT" -H "$SERVER_HOST" >> ~/.ssh/known_hosts
+          ssh -o BatchMode=yes -o ConnectTimeout=15 -p "$SERVER_PORT" "$SERVER_USER@$SERVER_HOST" 'bash -se' <<'REMOTE'
+          systemctl show pdmb-bot.service -p ActiveState -p SubState -p MainPID
+          listeners=$(ss -H -ltn 'sport = :3101')
+          if [ -n "$listeners" ]; then
+            echo "TCP 3101 is listening:"
+            ss -H -ltnp 'sport = :3101'
+            exit 1
+          fi
+          echo "No TCP listeners on port 3101 (IPv4 or IPv6)."
+          systemctl is-active --quiet pdmb-bot.service
+          REMOTE
