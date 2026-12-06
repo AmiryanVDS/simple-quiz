@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Check target relay prerequisites and PDMB
+      - name: Check PDMB and install the approved temporary transfer key
         env:
           SERVER_HOST: 89.124.83.34
           SERVER_PORT: ${{ vars.SERVER_PORT }}
@@ -40,22 +40,28 @@ jobs:
           echo "No TCP listeners on port 3101 (IPv4 or IPv6)."
           systemctl is-active --quiet pdmb-bot.service
           stage=/run/ai-detail-telegram-migration
-          rm -f -- "$stage/transport.key" "$stage/transport.crt"
-          printf 'AI_DETAIL_NEW_SSH_KEY='
-          awk 'NR == 1 {print $1, $2}' /etc/ssh/ssh_host_ed25519_key.pub
-          command -v python3 >/dev/null
-          command -v useradd >/dev/null
-          command -v flock >/dev/null
-          systemctl --version | head -n 1
-          printf 'Installer privilege UID=%s\n' "$(id -u)"
-          for name in ai-detail-relay ai-detail-tunnel; do
-            if getent passwd "$name" >/dev/null; then
-              echo "Existing service account: $name"
-            fi
-          done
-          for path in /opt/ai-detail-telegram-relay /etc/ai-detail-telegram-relay.env /etc/systemd/system/ai-detail-telegram-relay.service; do
-            if [ -e "$path" ]; then
-              echo "Existing relay path: $path"
-            fi
-          done
+          deploy_user=$(id -un)
+          if [ -n "$SUDO_USER" ]; then
+            deploy_user=$SUDO_USER
+          fi
+          deploy_home=$(getent passwd "$deploy_user" | cut -d: -f6)
+          test -d "$deploy_home/.ssh"
+          authorized="$deploy_home/.ssh/authorized_keys"
+          test -f "$authorized"
+          install -d -m 711 "$stage"
+          install -d -m 700 -o "$deploy_user" "$stage/inbox"
+          if [ ! -e "$stage/inbox/relay.json" ]; then
+            install -m 600 -o "$deploy_user" /dev/null "$stage/inbox/relay.json"
+          fi
+          key='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPw0oTewZKKqTEaIMd5K+Tj4wQsgH1dYuhSiUfTzqWDW'
+          expiry=$(date -u -d '+30 minutes' +%Y%m%d%H%M%SZ)
+          marker=ai-detail-relay-migration-20261206
+          if grep -Fq " $marker" "$authorized"; then
+            echo "A transfer key is already installed. Inspect it before replacing it."
+            exit 1
+          fi
+          printf 'restrict,from="77.246.98.56",expiry-time="%s",command="/usr/bin/dd of=/run/ai-detail-telegram-migration/inbox/relay.json bs=8193 count=1 iflag=fullblock status=none" %s %s\n' \
+            "$expiry" "$key" "$marker" >> "$authorized"
+          printf 'AI_DETAIL_NEW_SSH_USER=%s\n' "$deploy_user"
+          echo "Installed the owner-approved, 30-minute transfer key restricted to writing the relay inbox from the old VPS."
           REMOTE
