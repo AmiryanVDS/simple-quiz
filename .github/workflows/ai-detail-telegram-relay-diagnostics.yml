@@ -1,4 +1,4 @@
-name: Diagnose AI Detail Telegram relay after scheduled publication
+name: Check AI Detail relay image upload prerequisites
 
 on:
   push:
@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Read AI Detail relay status and publication-window logs
+      - name: Read AI Detail relay and image encoder prerequisites
         env:
           SERVER_HOST: 89.124.83.34
           SERVER_PORT: ${{ vars.SERVER_PORT }}
@@ -35,7 +35,21 @@ jobs:
           sha256sum /opt/ai-detail-telegram-relay/telegram-relay.py | awk '{print "live_source_sha256=" $1}'
           curl -fsS --noproxy '*' --max-time 8 -o /dev/null \
             -w 'relay_health_http=%{http_code}\n' http://127.0.0.1:3101/health
-          journalctl -u ai-detail-telegram-relay.service --since "2026-12-06 14:56:00 UTC" \
-            --no-pager -o short-iso -n 400 |
-            awk '/POST \/channel|relay error:|polling HTTP error:| Telegram polling enabled| Telegram relay listening/ {print}'
+          cat /etc/os-release | awk -F= '$1 ~ /^(ID|VERSION_ID)$/ {print}'
+          printf 'available_memory_kib='
+          awk '$1 == "MemAvailable:" {print $2}' /proc/meminfo
+          /usr/bin/python3 - <<'PYTHON'
+          import importlib.util
+          import sys
+          print("python_version=" + ".".join(map(str, sys.version_info[:3])))
+          if importlib.util.find_spec("PIL") is None:
+              print("pillow_installed=false")
+          else:
+              from PIL import features
+              print("pillow_installed=true")
+              print(f"pillow_webp_support={str(features.check('webp')).lower()}")
+          PYTHON
+          if command -v apt-cache >/dev/null; then
+            apt-cache policy python3-pil | awk '/^python3-pil:|Installed:|Candidate:/ {print}'
+          fi
           REMOTE
