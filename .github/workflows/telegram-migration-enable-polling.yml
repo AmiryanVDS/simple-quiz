@@ -1,0 +1,126 @@
+name: Enable Telegram polling on the new VPS
+
+on:
+  push:
+    branches:
+      - codex/telegram-migration-preflight
+    paths:
+      - .github/workflows/telegram-migration-enable-polling.yml
+
+permissions: {}
+
+jobs:
+  enable-polling:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Enable incoming Telegram updates after tunnel cutover
+        env:
+          SERVER_HOST: 89.124.83.34
+          SERVER_PORT: ${{ vars.SERVER_PORT }}
+          SERVER_USER: ${{ vars.SERVER_USER }}
+          SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$SERVER_PORT" && test -n "$SERVER_USER" && test -n "$SERVER_SSH_KEY"
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SERVER_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          ssh-keyscan -T 10 -p "$SERVER_PORT" -H "$SERVER_HOST" >> ~/.ssh/known_hosts
+          ssh -o BatchMode=yes -o ConnectTimeout=15 -p "$SERVER_PORT" "$SERVER_USER@$SERVER_HOST" 'bash -se' <<'REMOTE'
+          set -o pipefail
+          unit=ai-detail-telegram-relay.service
+          env=/etc/ai-detail-telegram-relay.env
+          state=/var/lib/ai-detail-telegram-migration
+          umask 077
+          install -d -m 700 "$state"
+          exec 9>"$state/enable-polling.lock"
+          flock -xn 9
+          systemctl is-active --quiet pdmb-bot.service
+          pdmb_pid=$(systemctl show pdmb-bot.service -p MainPID --value)
+          [ "$pdmb_pid" -gt 0 ]
+          [ "$(ss -H -ltn 'sport = :3101' | awk '{print $4}')" = "127.0.0.1:3101" ]
+          [ "$(grep -c '^TELEGRAM_POLLING_ENABLED=' "$env")" -eq 1 ]
+          grep -qx 'TELEGRAM_POLLING_ENABLED=0' "$env"
+          backup="$state/new-relay-before-polling.env"
+          if [ -f "$backup" ]; then
+            cmp -s "$backup" "$env"
+          else
+            cp -p "$env" "$backup"
+          fi
+          sed 's/^TELEGRAM_POLLING_ENABLED=0$/TELEGRAM_POLLING_ENABLED=1/' "$env" > "$state/new-relay-with-polling.env"
+          grep -qx 'TELEGRAM_POLLING_ENABLED=1' "$state/new-relay-with-polling.env"
+
+          rollback() {
+            result=$?
+            trap - EXIT
+            if [ "$result" -ne 0 ]; then
+              echo "New polling verification failed. Restoring relay mode without polling."
+              install -m 600 "$backup" "$env"
+              systemctl restart "$unit"
+              curl -fsS --noproxy '*' --retry 5 --retry-connrefused --retry-delay 1 --max-time 4 \
+                -o /dev/null http://127.0.0.1:3101/health
+              pid=$(systemctl show "$unit" -p MainPID --value)
+              tr '\0' '\n' < "/proc/$pid/environ" | grep -Fx 'TELEGRAM_POLLING_ENABLED=0'
+            fi
+            exit "$result"
+          }
+          trap rollback EXIT
+          install -m 600 "$state/new-relay-with-polling.env" "$env"
+          systemctl restart "$unit"
+          curl -fsS --noproxy '*' --retry 6 --retry-connrefused --retry-delay 2 --max-time 5 \
+            -o /dev/null http://127.0.0.1:3101/health
+          pid=$(systemctl show "$unit" -p MainPID --value)
+          [ "$pid" -gt 0 ]
+          tr '\0' '\n' < "/proc/$pid/environ" | grep -Fx 'TELEGRAM_POLLING_ENABLED=1'
+          last_poll_start=$(journalctl -u "$unit" "_PID=$pid" --grep '^Telegram polling enabled' \
+            --no-pager -n 1 --output cat)
+          [[ "$last_poll_start" == "Telegram polling enabled;"* ]]
+          echo "The new relay logged that polling started."
+
+          python3 - "$pid" <<'PYTHON'
+          import hashlib
+          import hmac
+          import json
+          import pathlib
+          import sys
+          import urllib.request
+
+          raw = pathlib.Path("/proc", sys.argv[1], "environ").read_bytes()
+          env = dict(item.decode().split("=", 1) for item in raw.split(b"\0") if b"=" in item)
+          token = env["TELEGRAM_BOT_TOKEN"]
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+          def probe(url, body, headers=None):
+              req = urllib.request.Request(
+                  url, body, {"content-type": "application/json", **(headers or {})},
+              )
+              try:
+                  with opener.open(req, timeout=15) as response:
+                      return json.load(response)
+              except (OSError, ValueError):
+                  raise SystemExit("A Telegram transport verification request failed") from None
+
+          info = probe(f"https://api.telegram.org/bot{token}/getWebhookInfo", b"{}")
+          if not info.get("ok") or info["result"]["url"]:
+              raise SystemExit("Telegram did not confirm polling-compatible bot settings")
+          body = b'{"update_id":-1,"message":{"text":"/start","chat":{"id":0,"type":"private","first_name":"Healthcheck"}}}'
+          signature = hmac.new(token.encode(), body, hashlib.sha256).hexdigest()
+          reply = probe(env["TELEGRAM_UPSTREAM_WEBHOOK_URL"], body, {
+              "x-ai-detail-relay-signature": signature,
+          })
+          if reply.get("method") != "sendMessage" or str(reply.get("chat_id")) != "0":
+              raise SystemExit("Production did not return the expected private /start response")
+          print("Telegram is in polling mode and production returned the correct private /start response without delivering a message.")
+          PYTHON
+
+          if journalctl -u "$unit" "_PID=$pid" --no-pager --output cat |
+              grep -E 'polling HTTP error: 409|Unable to start|delete webhook error'; then
+            echo "The new polling process reported a conflict."
+            exit 1
+          fi
+          systemctl is-active --quiet "$unit"
+          systemctl is-active --quiet pdmb-bot.service
+          [ "$(systemctl show pdmb-bot.service -p MainPID --value)" = "$pdmb_pid" ]
+          echo "pdmb-bot.service retains its original running process."
+          REMOTE
