@@ -14,7 +14,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Check PDMB and install the approved temporary transfer key
+      - name: Install and verify the AI Detail relay with polling disabled
         env:
           SERVER_HOST: 89.124.83.34
           SERVER_PORT: ${{ vars.SERVER_PORT }}
@@ -27,41 +27,191 @@ jobs:
           printf '%s\n' "$SERVER_SSH_KEY" > ~/.ssh/id_ed25519
           chmod 600 ~/.ssh/id_ed25519
           ssh-keyscan -T 10 -p "$SERVER_PORT" -H "$SERVER_HOST" >> ~/.ssh/known_hosts
-          printf 'AI_DETAIL_NEW_SSH_PORT=%s\n' "$SERVER_PORT"
           ssh -o BatchMode=yes -o ConnectTimeout=15 -p "$SERVER_PORT" "$SERVER_USER@$SERVER_HOST" \
             'if [ "$(id -u)" -eq 0 ]; then exec bash -se; else exec sudo -n bash -se; fi' <<'REMOTE'
-          systemctl show pdmb-bot.service -p ActiveState -p SubState -p MainPID
-          listeners=$(ss -H -ltn 'sport = :3101')
-          if [ -n "$listeners" ]; then
-            echo "TCP 3101 is listening:"
-            ss -H -ltnp 'sport = :3101'
-            exit 1
-          fi
-          echo "No TCP listeners on port 3101 (IPv4 or IPv6)."
-          systemctl is-active --quiet pdmb-bot.service
+          set -o pipefail
           stage=/run/ai-detail-telegram-migration
+          inbox="$stage/inbox/relay.json"
+          test -s "$inbox"
+          exec 9>"$stage/install.lock"
+          flock -xn 9
           deploy_user=$(id -un)
           if [ -n "$SUDO_USER" ]; then
             deploy_user=$SUDO_USER
           fi
           deploy_home=$(getent passwd "$deploy_user" | cut -d: -f6)
-          test -d "$deploy_home/.ssh"
-          authorized="$deploy_home/.ssh/authorized_keys"
-          test -f "$authorized"
-          install -d -m 711 "$stage"
-          install -d -m 700 -o "$deploy_user" "$stage/inbox"
-          if [ ! -e "$stage/inbox/relay.json" ]; then
-            install -m 600 -o "$deploy_user" /dev/null "$stage/inbox/relay.json"
-          fi
-          key='ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPw0oTewZKKqTEaIMd5K+Tj4wQsgH1dYuhSiUfTzqWDW'
-          expiry=$(date -u -d '+30 minutes' +%Y%m%d%H%M%SZ)
-          marker=ai-detail-relay-migration-20261206
-          if grep -Fq " $marker" "$authorized"; then
-            echo "A transfer key is already installed. Inspect it before replacing it."
-            exit 1
-          fi
-          printf 'restrict,from="77.246.98.56",expiry-time="%s",command="/usr/bin/dd of=/run/ai-detail-telegram-migration/inbox/relay.json bs=8193 count=1 iflag=fullblock status=none" %s %s\n' \
-            "$expiry" "$key" "$marker" >> "$authorized"
-          printf 'AI_DETAIL_NEW_SSH_USER=%s\n' "$deploy_user"
-          echo "Installed the owner-approved, 30-minute transfer key restricted to writing the relay inbox from the old VPS."
+          python3 - "$deploy_home/.ssh/authorized_keys" <<'PYTHON'
+          import os
+          import pathlib
+          import tempfile
+          import sys
+
+          keys = pathlib.Path(sys.argv[1])
+          marker = " ai-detail-relay-migration-20261206"
+          old_lines = keys.read_text().splitlines(keepends=True)
+          new_lines = [line for line in old_lines if not line.rstrip().endswith(marker)]
+          if len(new_lines) != len(old_lines):
+              info = keys.stat()
+              with tempfile.NamedTemporaryFile(mode="w", dir=keys.parent, delete=False) as replacement:
+                  os.fchmod(replacement.fileno(), info.st_mode & 0o777)
+                  os.fchown(replacement.fileno(), info.st_uid, info.st_gid)
+                  replacement.writelines(new_lines)
+              os.replace(replacement.name, keys)
+          print("The approved temporary transfer key was removed.")
+          PYTHON
+
+          systemctl is-active --quiet pdmb-bot.service
+          pdmb_pid=$(systemctl show pdmb-bot.service -p MainPID --value)
+          [ "$pdmb_pid" -gt 0 ]
+          [ -z "$(ss -H -ltn 'sport = :3101')" ]
+          echo "TCP 3101 is free before installation."
+          unit=ai-detail-telegram-relay.service
+          env_file=/etc/ai-detail-telegram-relay.env
+          unit_file=/etc/systemd/system/"$unit"
+          script_dir=/opt/ai-detail-telegram-relay
+          for path in "$env_file" "$unit_file" "$script_dir"; do
+            if [ -e "$path" ]; then
+              echo "Relay path already exists: $path"
+              exit 1
+            fi
+          done
+
+          umask 077
+          python3 - "$inbox" "$stage" <<'PYTHON'
+          import base64
+          import gzip
+          import hashlib
+          import json
+          import pathlib
+          import re
+          import sys
+          import urllib.error
+          import urllib.request
+
+          inbox = pathlib.Path(sys.argv[1])
+          stage = pathlib.Path(sys.argv[2])
+          if inbox.stat().st_size >= 8193:
+              raise SystemExit("Unexpected size for the staged configuration")
+          config = json.loads(inbox.read_text())
+          token = config["TELEGRAM_BOT_TOKEN"]
+          secret = config["TELEGRAM_RELAY_SECRET"]
+          upstream = config["TELEGRAM_UPSTREAM_WEBHOOK_URL"]
+          if not re.fullmatch(r"\d+:[A-Za-z0-9_-]+", token) or not re.fullmatch(r"[\x21-\x7e]+", secret):
+              raise SystemExit("The staged credentials do not match the relay input format")
+          if upstream != "https://ai-detail.ru/api/telegram/webhook":
+              raise SystemExit("Unexpected relay upstream URL")
+          source = gzip.decompress(base64.b64decode(config["relay_source"], validate=True))
+          if hashlib.sha256(source).hexdigest() != "30c6ab7a4d755d665232f5ae4b3ee0defca03b83918663a97b7983b7a69f183b":
+              raise SystemExit("Transferred relay source fails the GitHub checksum")
+          compile(source, "telegram-relay.py", "exec")
+
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+          def telegram(method, body):
+              request = urllib.request.Request(
+                  f"https://api.telegram.org/bot{token}/{method}",
+                  data=json.dumps(body).encode(),
+                  headers={"content-type": "application/json"},
+              )
+              try:
+                  with opener.open(request, timeout=10) as response:
+                      data = json.load(response)
+              except (OSError, ValueError):
+                  raise SystemExit(f"Telegram {method} failed on the new VPS") from None
+              if not data.get("ok"):
+                  raise SystemExit(f"Telegram rejected {method} on the new VPS")
+              return data["result"]
+
+          bot = telegram("getMe", {})
+          if bot["username"].casefold() != "ai_detailbot":
+              raise SystemExit("The transferred token belongs to a different bot")
+          chat_id = int(config["support_chat_id"])
+          chat = telegram("getChat", {"chat_id": chat_id})
+          member = telegram("getChatMember", {"chat_id": chat_id, "user_id": bot["id"]})
+          if chat["id"] != chat_id or chat["type"] not in ("group", "supergroup"):
+              raise SystemExit("Telegram returned a different support chat")
+          if member["status"] in ("left", "kicked") or (member["status"] == "restricted" and not member.get("is_member")):
+              raise SystemExit("The AI Detail bot cannot access the configured support chat")
+          print("Telegram confirmed @AI_Detailbot and its membership in the production support chat.")
+
+          def env_quote(value):
+              return '"' + value.replace("\\", "\\\\").replace('"', '\\"').replace("$", "\\$").replace(chr(96), "\\" + chr(96)) + '"'
+          (stage / "relay.env").write_text(
+              f"TELEGRAM_BOT_TOKEN={env_quote(token)}\n"
+              f"TELEGRAM_RELAY_SECRET={env_quote(secret)}\n"
+              f"TELEGRAM_UPSTREAM_WEBHOOK_URL={upstream}\n"
+              "TELEGRAM_RELAY_HOST=127.0.0.1\n"
+              "TELEGRAM_RELAY_PORT=3101\n"
+              "TELEGRAM_POLLING_ENABLED=0\n"
+          )
+          (stage / "telegram-relay.py").write_bytes(source)
+          PYTHON
+
+          id ai-detail-relay >/dev/null 2>&1 || useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin ai-detail-relay
+          id ai-detail-tunnel >/dev/null 2>&1 || useradd --system --user-group --create-home --home-dir /home/ai-detail-tunnel --shell /usr/sbin/nologin ai-detail-tunnel
+          case "$(getent passwd ai-detail-tunnel | cut -d: -f6-7)" in
+            /home/ai-detail-tunnel:/usr/sbin/nologin) ;;
+            *) echo "Unexpected existing AI Detail tunnel account"; exit 1 ;;
+          esac
+          auth_dir=/home/ai-detail-tunnel/.ssh
+          install -d -m 700 -o ai-detail-tunnel -g ai-detail-tunnel "$auth_dir"
+          key_line='restrict,port-forwarding,permitopen="127.0.0.1:3101" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINRcO9CLJXMutDCwkOZZ2QSrSUwRf163S5DxReNoQ4zq ai-detail-telegram-relay'
+          touch "$auth_dir/authorized_keys"
+          grep -qxF "$key_line" "$auth_dir/authorized_keys" || printf '%s\n' "$key_line" >> "$auth_dir/authorized_keys"
+          chown ai-detail-tunnel:ai-detail-tunnel "$auth_dir/authorized_keys"
+          chmod 600 "$auth_dir/authorized_keys"
+
+          install -d -m 755 "$script_dir"
+          install -m 755 "$stage/telegram-relay.py" "$script_dir/telegram-relay.py"
+          install -m 600 "$stage/relay.env" "$env_file"
+          printf '%s' 'W1VuaXRdCkRlc2NyaXB0aW9uPUFJIERldGFpbCBUZWxlZ3JhbSByZWxheQpBZnRlcj1uZXR3b3JrLW9ubGluZS50YXJnZXQKV2FudHM9bmV0d29yay1vbmxpbmUudGFyZ2V0CgpbU2VydmljZV0KVHlwZT1zaW1wbGUKVXNlcj1haS1kZXRhaWwtcmVsYXkKR3JvdXA9YWktZGV0YWlsLXJlbGF5CkVudmlyb25tZW50RmlsZT0vZXRjL2FpLWRldGFpbC10ZWxlZ3JhbS1yZWxheS5lbnYKRXhlY1N0YXJ0PS91c3IvYmluL3B5dGhvbjMgL29wdC9haS1kZXRhaWwtdGVsZWdyYW0tcmVsYXkvdGVsZWdyYW0tcmVsYXkucHkKUmVzdGFydD1vbi1mYWlsdXJlClJlc3RhcnRTZWM9MwpOb05ld1ByaXZpbGVnZXM9dHJ1ZQpQcml2YXRlVG1wPXRydWUKUHJvdGVjdFN5c3RlbT1zdHJpY3QKUHJvdGVjdEhvbWU9dHJ1ZQpSZXN0cmljdEFkZHJlc3NGYW1pbGllcz1BRl9JTkVUIEFGX0lORVQ2CkxvY2tQZXJzb25hbGl0eT10cnVlCk1lbW9yeURlbnlXcml0ZUV4ZWN1dGU9dHJ1ZQoKW0luc3RhbGxdCldhbnRlZEJ5PW11bHRpLXVzZXIudGFyZ2V0Cg==' | base64 -d > "$unit_file"
+          chmod 644 "$unit_file"
+          rm -f -- "$inbox" "$stage/relay.env" "$stage/telegram-relay.py"
+          systemd-analyze verify "$unit_file"
+          grep -qx 'TELEGRAM_POLLING_ENABLED=0' "$env_file"
+          [ -z "$(ss -H -ltn 'sport = :3101')" ]
+          echo "TCP 3101 is free and the environment explicitly disables polling before first start."
+          systemctl daemon-reload
+          systemctl enable --now "$unit"
+          curl -fsS --noproxy '*' --retry 5 --retry-connrefused --retry-delay 1 --max-time 4 \
+            http://127.0.0.1:3101/health
+          printf '\n'
+          [ "$(ss -H -ltn 'sport = :3101' | awk '{print $4}')" = "127.0.0.1:3101" ]
+
+          pid=$(systemctl show "$unit" -p MainPID --value)
+          python3 - "$pid" <<'PYTHON'
+          import json
+          import pathlib
+          import sys
+          import urllib.error
+          import urllib.request
+
+          raw = pathlib.Path("/proc", sys.argv[1], "environ").read_bytes()
+          env = dict(item.decode().split("=", 1) for item in raw.split(b"\0") if b"=" in item)
+          if env.get("TELEGRAM_POLLING_ENABLED") != "0":
+              raise SystemExit("Polling is not disabled in the live relay")
+          secret = env["TELEGRAM_RELAY_SECRET"]
+          opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+          def request(path, payload, headers):
+              req = urllib.request.Request(
+                  f"http://127.0.0.1:3101/{path}", json.dumps(payload).encode(),
+                  {"content-type": "application/json", **headers},
+              )
+              try:
+                  with opener.open(req, timeout=20) as response:
+                      return response.status, json.load(response)
+              except urllib.error.HTTPError as error:
+                  return error.code, {}
+
+          headers = {"authorization": f"Bearer {secret}"}
+          if request("send", {}, {})[0] != 401 or request("send", {}, headers)[0] != 400:
+              raise SystemExit("Unexpected authorization response from new relay")
+          status, data = request("channel", {"action": "status"}, headers)
+          result = data.get("result") or {}
+          if status != 200 or not result.get("canPost") or result.get("bot", "").casefold() != "ai_detailbot":
+              raise SystemExit("Telegram channel publishing permissions could not be verified")
+          print("Live polling is disabled, authorization passed, and Telegram confirmed channel publishing rights.")
+          PYTHON
+          systemctl is-active --quiet pdmb-bot.service
+          [ "$(systemctl show pdmb-bot.service -p MainPID --value)" = "$pdmb_pid" ]
+          echo "pdmb-bot.service is active with the same PID as before installation."
           REMOTE
