@@ -1,0 +1,164 @@
+name: Deploy AI Detail Telegram file-based albums
+
+on:
+  push:
+    branches:
+      - codex/telegram-migration-preflight
+    paths:
+      - .github/workflows/ai-detail-telegram-file-upload.yml
+
+permissions: {}
+concurrency:
+  group: pdmb-production
+  cancel-in-progress: false
+
+jobs:
+  update-ai-detail-relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Validate, replace, and verify only the AI Detail Telegram relay
+        env:
+          SERVER_HOST: 89.124.83.34
+          SERVER_PORT: ${{ vars.SERVER_PORT }}
+          SERVER_USER: ${{ vars.SERVER_USER }}
+          SERVER_SSH_KEY: ${{ secrets.SERVER_SSH_KEY }}
+        run: |
+          set -euo pipefail
+          test -n "$SERVER_PORT" && test -n "$SERVER_USER" && test -n "$SERVER_SSH_KEY"
+          umask 077
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "$SERVER_SSH_KEY" > ~/.ssh/id_ed25519
+          [ "$SERVER_PORT" = 22 ]
+          printf '%s\n' '89.124.83.34 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIJZGpPRtGANcBxfZIcyVt0JbPEdYOvZemy96Wtfg0GvI' > ~/.ssh/known_hosts
+          ssh -o StrictHostKeyChecking=yes -o IdentitiesOnly=yes -o BatchMode=yes -o ConnectTimeout=15 \
+            -p "$SERVER_PORT" "$SERVER_USER@$SERVER_HOST" 'bash -se' <<'REMOTE'
+          set -uo pipefail
+          [ "$(date -u +%s)" -lt 1796571628 ]
+          unit=ai-detail-telegram-relay.service
+          env=/etc/ai-detail-telegram-relay.env
+          script=/opt/ai-detail-telegram-relay/telegram-relay.py
+          state=/var/lib/ai-detail-telegram-migration
+          backup="$state/relay-before-file-upload-20261206.py"
+          umask 077
+          install -d -m 700 "$state"
+          exec 9>"$state/relay-code-update.lock"
+          flock -xn 9
+          systemctl is-active --quiet "$unit"
+          systemctl is-active --quiet pdmb-bot.service
+          pdmb_pid=$(systemctl show pdmb-bot.service -p MainPID --value)
+          [ "$pdmb_pid" -gt 0 ]
+          [ "$(ss -H -ltn 'sport = :3101' | awk '{print $4}')" = "127.0.0.1:3101" ]
+          grep -qx 'TELEGRAM_POLLING_ENABLED=1' "$env"
+          current=$(sha256sum "$script" | awk '{print $1}')
+          [ "$current" = 7a26504e567e62223c7def3a7420259ec4a5c04da44660a2789e97bdbcf5d370 ]
+
+          # Install only the distro codec dependency and keep unrelated packages/services untouched.
+          if ! /usr/bin/python3 -c 'from PIL import features; assert features.check("webp")' >/dev/null 2>&1; then
+            plan=$(apt-get --simulate --no-upgrade --no-remove --no-install-recommends install python3-pil)
+            if grep -Eq '^Remv |^Inst [^ ]+ \[' <<<"$plan"; then
+              echo "The codec requires removal or upgrading of an existing package; relay source is unchanged."
+              exit 1
+            fi
+            DEBIAN_FRONTEND=noninteractive NEEDRESTART_MODE=l \
+              apt-get --no-upgrade --no-remove --no-install-recommends -y install python3-pil
+          fi
+          /usr/bin/python3 -c 'from PIL import features; assert features.check("webp")'
+          [ "$(systemctl show pdmb-bot.service -p MainPID --value)" = "$pdmb_pid" ]
+          if [ -e "$backup" ]; then
+            cmp -s "$backup" "$script"
+          else
+            install -m 600 "$script" "$backup"
+          fi
+
+          candidate=$(mktemp /opt/ai-detail-telegram-relay/.relay-source.XXXXXXXX)
+          changed=0
+          health() {
+            curl -fsS --noproxy '*' --retry 7 --retry-connrefused --retry-delay 1 --max-time 4 \
+              -o /dev/null http://127.0.0.1:3101/health
+          }
+          cleanup() {
+            result=$?
+            trap - EXIT
+            if [ "$result" -ne 0 ] && [ "$changed" -eq 1 ]; then
+              echo "New relay failed verification. Restoring the previous relay source."
+              install -m 755 "$backup" "$candidate"
+              mv -fT -- "$candidate" "$script"
+              systemctl restart "$unit"
+              health
+              echo "Previous relay restored and healthy."
+            fi
+            rm -f -- "$candidate"
+            exit "$result"
+          }
+          trap cleanup EXIT
+          base64 -d > "$candidate" <<'GITHUB_RELAY_SOURCE'
+          IyEvdXNyL2Jpbi9lbnYgcHl0aG9uMwppbXBvcnQgaG1hYwppbXBvcnQgaW8KaW1wb3J0IGpzb24KaW1wb3J0IG9zCmltcG9ydCByZQppbXBvcnQgdGVtcGZpbGUKaW1wb3J0IHRocmVhZGluZwppbXBvcnQgdGltZQppbXBvcnQgdXJsbGliLmVycm9yCmltcG9ydCB1cmxsaWIucmVxdWVzdAppbXBvcnQgdXVpZAoKZnJvbSBodHRwLnNlcnZlciBpbXBvcnQgQmFzZUhUVFBSZXF1ZXN0SGFuZGxlciwgVGhyZWFkaW5nSFRUUFNlcnZlcgoKZnJvbSBQSUwgaW1wb3J0IEltYWdlLCBJbWFnZU9wcwoKCkJPVF9UT0tFTiA9IG9zLmVudmlyb25bIlRFTEVHUkFNX0JPVF9UT0tFTiJdLnN0cmlwKCkKUkVMQVlfU0VDUkVUID0gb3MuZW52aXJvbi5nZXQoIlRFTEVHUkFNX1JFTEFZX1NFQ1JFVCIsICIiKS5zdHJpcCgpCkxJU1RFTl9IT1NUID0gb3MuZW52aXJvbi5nZXQoIlRFTEVHUkFNX1JFTEFZX0hPU1QiLCAiMTI3LjAuMC4xIikKTElTVEVOX1BPUlQgPSBpbnQob3MuZW52aXJvbi5nZXQoIlRFTEVHUkFNX1JFTEFZX1BPUlQiLCAiMzEwMSIpKQojINCS0JDQltCd0J46INCx0LXQtyBURUxFR1JBTV9QT0xMSU5HX0VOQUJMRUQgcmVsYXkg0YDQsNCx0L7RgtCw0LXRgiDRgtC+0LvRjNC60L4g0L3QsCDQuNGB0YXQvtC00Y/RidC40LUgKC9zZW5kKSDQuCDQndCVINC30LDQsdC40YDQsNC10YIKIyDQvtCx0L3QvtCy0LvQtdC90LjRjyDRgyBUZWxlZ3JhbS4g0KLQvtCz0LTQsCDQstGF0L7QtNGP0YnQuNC5INC60LDQvdCw0Lsg0LHQvtGC0LAg0LzRkdGA0YLQsjog0YHRgtGD0LTQuNGPINC90LUg0LzQvtC20LXRgiDQv9GA0LjQstGP0LfQsNGC0Ywg0YfQsNGCINC/0L4g0LrQvtC00YMKIyDQuNC3INC60LDQsdC40L3QtdGC0LAsINC+0LHRgNCw0YnQtdC90LjRjyDQsiDQv9C+0LTQtNC10YDQttC60YMg0L3QtSDQtNC+0YXQvtC00Y/Rgi4g0J/RgNC4INGN0YLQvtC8INGD0LLQtdC00L7QvNC70LXQvdC40Y8g0L4g0LvQuNC00LDRhSDRg9GF0L7QtNGP0YIg0LrQsNC6INC+0LHRi9GH0L3QviwKIyDQv9C+0Y3RgtC+0LzRgyDRgdC+INGB0YLQvtGA0L7QvdGLINC/0YDQuNC70L7QttC10L3QuNGPINCy0YHRkSDQstGL0LPQu9GP0LTQuNGCINGA0LDQsdC+0YfQuNC8LiDQn9GA0L7QstC10YDRj9GC0Ywg0YLQvtC70YzQutC+INC20LjQstGL0Lwg0YHQvtC+0LHRidC10L3QuNC10Lwg0LHQvtGC0YMuClBPTExJTkdfRU5BQkxFRCA9IG9zLmVudmlyb24uZ2V0KCJURUxFR1JBTV9QT0xMSU5HX0VOQUJMRUQiLCAiIikuc3RyaXAoKS5sb3dlcigpIGluIHsiMSIsICJ0cnVlIiwgInllcyJ9ClVQU1RSRUFNX1dFQkhPT0tfVVJMID0gb3MuZW52aXJvbi5nZXQoIlRFTEVHUkFNX1VQU1RSRUFNX1dFQkhPT0tfVVJMIiwgIiIpLnN0cmlwKCkKQ0hBVF9JRF9SRSA9IHJlLmNvbXBpbGUociJeLT9cZCskIikKRURJVE9SSUFMX0NIQU5ORUwgPSAiQGFpX2RldGFpbCIKRURJVE9SSUFMX01BWF9QSE9UT19CWVRFUyA9IDEwXzAwMF8wMDAKRURJVE9SSUFMX0lNQUdFX1JFID0gcmUuY29tcGlsZSgKICAgIHIiaHR0cHM6Ly9haS1kZXRhaWxcLnJ1Lyg/Omhlcm8tc3R1ZGlvfGNhdGFsb2d8Z3RhNnx3aGVlbC1oZXJvfHdyYXAtaGVyb3x0aW50LWhlcm8pL1tcdy4vLV0rXC4oPzp3ZWJwfGpwZT9nfHBuZykiLAogICAgcmUuSUdOT1JFQ0FTRSB8IHJlLkFTQ0lJLAopCgpFRElUT1JJQUxfTElOS19SRSA9IHJlLmNvbXBpbGUociIiIig/Ol4oW15cclxuOi88Pl17MSwxMjB9Pykg4oaSICk/KGh0dHBzOi8vW15cczw+IicoKVtcXXt9XFxdKykiIiIsIHJlLklHTk9SRUNBU0UgfCByZS5NVUxUSUxJTkUpCkVESVRPUklBTF9TSVRFX1JFID0gcmUuY29tcGlsZShyImh0dHBzOi8vKD86d3d3XC4pP2FpLWRldGFpbFwucnUoPzpbLz8jXXwkKSIsIHJlLklHTk9SRUNBU0UpCgoKZGVmIGZvcm1hdF9jaGFubmVsX3Bvc3RfbGlua3Moc291cmNlKToKICAgIHBhcnRzID0gW10KICAgIGVudGl0aWVzID0gW10KICAgIGN1cnNvciA9IDAKICAgIG9mZnNldCA9IDAKICAgIGZvciBtYXRjaCBpbiBFRElUT1JJQUxfTElOS19SRS5maW5kaXRlcihzb3VyY2UpOgogICAgICAgIHVybCA9IG1hdGNoWzJdLnJzdHJpcCgiLiwhPzs6IikKICAgICAgICBpZiBub3QgRURJVE9SSUFMX1NJVEVfUkUubWF0Y2godXJsKToKICAgICAgICAgICAgY29udGludWUKICAgICAgICBsYWJlbCA9IChtYXRjaFsxXSBvciAiIikuc3RyaXAoKSBvciAiQUkgRGV0YWlsIgogICAgICAgIHByZWZpeCA9IHNvdXJjZVtjdXJzb3I6bWF0Y2guc3RhcnQoKV0KICAgICAgICBvZmZzZXQgKz0gbGVuKHByZWZpeC5lbmNvZGUoInV0Zi0xNi1sZSIpKSAvLyAyCiAgICAgICAgbGVuZ3RoID0gbGVuKGxhYmVsLmVuY29kZSgidXRmLTE2LWxlIikpIC8vIDIKICAgICAgICBlbnRpdGllcy5hcHBlbmQoeyJ0eXBlIjogInRleHRfbGluayIsICJvZmZzZXQiOiBvZmZzZXQsICJsZW5ndGgiOiBsZW5ndGgsICJ1cmwiOiB1cmx9KQogICAgICAgIHBhcnRzLmV4dGVuZCgocHJlZml4LCBsYWJlbCkpCiAgICAgICAgb2Zmc2V0ICs9IGxlbmd0aAogICAgICAgIGN1cnNvciA9IG1hdGNoLmVuZCgpIC0gKGxlbihtYXRjaFsyXSkgLSBsZW4odXJsKSkKICAgIHBhcnRzLmFwcGVuZChzb3VyY2VbY3Vyc29yOl0pCiAgICByZXR1cm4gIiIuam9pbihwYXJ0cyksIGVudGl0aWVzCgoKZGVmIGpzb25fcmVxdWVzdCh1cmwsIHBheWxvYWQsIGhlYWRlcnM9Tm9uZSwgdGltZW91dD0zMCk6CiAgICBib2R5ID0ganNvbi5kdW1wcyhwYXlsb2FkLCBlbnN1cmVfYXNjaWk9RmFsc2UsIHNlcGFyYXRvcnM9KCIsIiwgIjoiKSkuZW5jb2RlKCJ1dGYtOCIpCiAgICByZXF1ZXN0ID0gdXJsbGliLnJlcXVlc3QuUmVxdWVzdCgKICAgICAgICB1cmwsCiAgICAgICAgZGF0YT1ib2R5LAogICAgICAgIGhlYWRlcnM9eyJjb250ZW50LXR5cGUiOiAiYXBwbGljYXRpb24vanNvbiIsICoqKGhlYWRlcnMgb3Ige30pfSwKICAgICAgICBtZXRob2Q9IlBPU1QiLAogICAgKQogICAgd2l0aCB1cmxsaWIucmVxdWVzdC51cmxvcGVuKHJlcXVlc3QsIHRpbWVvdXQ9dGltZW91dCkgYXMgcmVzcG9uc2U6CiAgICAgICAgcmV0dXJuIGpzb24ubG9hZHMocmVzcG9uc2UucmVhZCgpKQoKCmRlZiBlZGl0b3JpYWxfdGltZW91dChkZWFkbGluZSk6CiAgICByZW1haW5pbmcgPSBkZWFkbGluZSAtIHRpbWUubW9ub3RvbmljKCkKICAgIGlmIHJlbWFpbmluZyA8PSAwOgogICAgICAgIHJhaXNlIFRpbWVvdXRFcnJvcigiZWRpdG9yaWFsIHVwbG9hZCBkZWFkbGluZSBleGNlZWRlZCIpCiAgICByZXR1cm4gcmVtYWluaW5nCgoKY2xhc3MgRWRpdG9yaWFsUGhvdG9SZWRpcmVjdEhhbmRsZXIodXJsbGliLnJlcXVlc3QuSFRUUFJlZGlyZWN0SGFuZGxlcik6CiAgICBkZWYgcmVkaXJlY3RfcmVxdWVzdChzZWxmLCByZXEsIGZwLCBjb2RlLCBtc2csIGhlYWRlcnMsIG5ld3VybCk6CiAgICAgICAgaWYgbm90IEVESVRPUklBTF9JTUFHRV9SRS5mdWxsbWF0Y2gobmV3dXJsKSBvciAiLi4iIGluIG5ld3VybC5zcGxpdCgiLyIpOgogICAgICAgICAgICByYWlzZSBWYWx1ZUVycm9yKCJpbnZhbGlkIGVkaXRvcmlhbCBwaG90byByZWRpcmVjdCIpCiAgICAgICAgcmV0dXJuIHN1cGVyKCkucmVkaXJlY3RfcmVxdWVzdChyZXEsIGZwLCBjb2RlLCBtc2csIGhlYWRlcnMsIG5ld3VybCkKCgpkZWYgbG9hZF9lZGl0b3JpYWxfanBlZyhvcGVuZXIsIHVybCwgZGVhZGxpbmUpOgogICAgdHJ5OgogICAgICAgIHdpdGggb3BlbmVyLm9wZW4odXJsLCB0aW1lb3V0PW1pbig1LCBlZGl0b3JpYWxfdGltZW91dChkZWFkbGluZSkpKSBhcyByZXNwb25zZToKICAgICAgICAgICAgZGF0YSA9IHJlc3BvbnNlLnJlYWQoRURJVE9SSUFMX01BWF9QSE9UT19CWVRFUyArIDEpCiAgICBleGNlcHQgdXJsbGliLmVycm9yLkhUVFBFcnJvciBhcyBlcnJvcjoKICAgICAgICBwcmludChmIkVkaXRvcmlhbCBwaG90byBkb3dubG9hZCByZWplY3RlZDogSFRUUCB7ZXJyb3IuY29kZX0iLCBmbHVzaD1UcnVlKQogICAgICAgIHJhaXNlIFZhbHVlRXJyb3IoImVkaXRvcmlhbCBwaG90byBjb3VsZCBub3QgYmUgZG93bmxvYWRlZCIpIGZyb20gTm9uZQogICAgaWYgbm90IGRhdGEgb3IgbGVuKGRhdGEpID4gRURJVE9SSUFMX01BWF9QSE9UT19CWVRFUzoKICAgICAgICByYWlzZSBWYWx1ZUVycm9yKCJpbnZhbGlkIGVkaXRvcmlhbCBwaG90byBzaXplIikKICAgIGVkaXRvcmlhbF90aW1lb3V0KGRlYWRsaW5lKQogICAgd2l0aCBJbWFnZS5vcGVuKGlvLkJ5dGVzSU8oZGF0YSkpIGFzIG9yaWdpbmFsOgogICAgICAgIHdpZHRoLCBoZWlnaHQgPSBvcmlnaW5hbC5zaXplCiAgICAgICAgaWYgd2lkdGggKyBoZWlnaHQgPiAxMDAwMCBvciBtYXgod2lkdGgsIGhlaWdodCkgPiAyMCAqIG1pbih3aWR0aCwgaGVpZ2h0KToKICAgICAgICAgICAgcmFpc2UgVmFsdWVFcnJvcigiaW52YWxpZCBlZGl0b3JpYWwgcGhvdG8gZGltZW5zaW9ucyIpCiAgICAgICAgd2l0aCBJbWFnZU9wcy5leGlmX3RyYW5zcG9zZShvcmlnaW5hbCkgYXMgb3JpZW50ZWQsIG9yaWVudGVkLmNvbnZlcnQoIlJHQiIpIGFzIGltYWdlOgogICAgICAgICAgICB3aXRoIGlvLkJ5dGVzSU8oKSBhcyBqcGVnOgogICAgICAgICAgICAgICAgaW1hZ2Uuc2F2ZShqcGVnLCAiSlBFRyIsIHF1YWxpdHk9OTMpCiAgICAgICAgICAgICAgICBpZiBqcGVnLnRlbGwoKSA+IEVESVRPUklBTF9NQVhfUEhPVE9fQllURVM6CiAgICAgICAgICAgICAgICAgICAgcmFpc2UgVmFsdWVFcnJvcigiZWRpdG9yaWFsIEpQRUcgZXhjZWVkcyB0aGUgdXBsb2FkIGxpbWl0IikKICAgICAgICAgICAgICAgIHJldHVybiBqcGVnLmdldHZhbHVlKCkKCgpkZWYgbG9nX2VkaXRvcmlhbF91cGxvYWRfcmVqZWN0aW9uKG1ldGhvZCwgZXJyb3IpOgogICAgdHJ5OgogICAgICAgIHJlcGx5ID0ganNvbi5sb2FkcyhlcnJvci5yZWFkKDQwOTYpKQogICAgICAgIGRlc2NyaXB0aW9uID0gcmVwbHkuZ2V0KCJkZXNjcmlwdGlvbiIsICIiKS5sb3dlcigpIGlmIGlzaW5zdGFuY2UocmVwbHksIGRpY3QpIGVsc2UgIiIKICAgIGV4Y2VwdCAoT1NFcnJvciwgVmFsdWVFcnJvciwgQXR0cmlidXRlRXJyb3IpOgogICAgICAgIGRlc2NyaXB0aW9uID0gIiIKICAgIGNhdGVnb3J5ID0gIm90aGVyIgogICAgZm9yIHBocmFzZSwgbGFiZWwgaW4gKAogICAgICAgICgiY2FuJ3QgcGFyc2UgZW50aXRpZXMiLCAiY2FwdGlvbl9lbnRpdGllcyIpLAogICAgICAgICgid3JvbmcgdHlwZSBvZiB0aGUgd2ViIHBhZ2UgY29udGVudCIsICJtZWRpYV90eXBlIiksCiAgICAgICAgKCJwaG90b19pbnZhbGlkX2RpbWVuc2lvbnMiLCAicGhvdG9fZGltZW5zaW9ucyIpLAogICAgICAgICgiaW1hZ2VfcHJvY2Vzc19mYWlsZWQiLCAiaW1hZ2VfcHJvY2Vzc2luZyIpLAogICAgICAgICgiZmlsZSBpcyB0b28gYmlnIiwgImZpbGVfc2l6ZSIpLAogICAgICAgICgibm90IGVub3VnaCByaWdodHMiLCAicHVibGlzaF9wZXJtaXNzaW9uIiksCiAgICAgICAgKCJ0b28gbWFueSByZXF1ZXN0cyIsICJyYXRlX2xpbWl0IiksCiAgICApOgogICAgICAgIGlmIHBocmFzZSBpbiBkZXNjcmlwdGlvbjoKICAgICAgICAgICAgY2F0ZWdvcnkgPSBsYWJlbAogICAgICAgICAgICBicmVhawogICAgcHJpbnQoZiJUZWxlZ3JhbSBlZGl0b3JpYWwgdXBsb2FkIHJlamVjdGVkOiBtZXRob2Q9e21ldGhvZH0gSFRUUD17ZXJyb3IuY29kZX0gY2F0ZWdvcnk9e2NhdGVnb3J5fSIsIGZsdXNoPVRydWUpCgoKZGVmIGVkaXRvcmlhbF9tdWx0aXBhcnRfcmVxdWVzdChtZXRob2QsIHBheWxvYWQsIGZpbGVzKToKICAgIGRlYWRsaW5lID0gdGltZS5tb25vdG9uaWMoKSArIDIyCiAgICBwcmVwYXJlX3VudGlsID0gZGVhZGxpbmUgLSAxMgogICAgb3BlbmVyID0gdXJsbGliLnJlcXVlc3QuYnVpbGRfb3BlbmVyKEVkaXRvcmlhbFBob3RvUmVkaXJlY3RIYW5kbGVyKCkpCiAgICBib3VuZGFyeSA9IHV1aWQudXVpZDQoKS5oZXgKICAgIHNlcGFyYXRvciA9IGYiLS17Ym91bmRhcnl9XHJcbiIuZW5jb2RlKCJhc2NpaSIpCiAgICAjIEtlZXAgdGhlIGNvbXBsZXRlIGFsYnVtIG91dCBvZiBtZW1vcnkgd2hlbiBwcm9jZXNzaW5nIGxhcmdlIHBob3Rvcy4KICAgIHdpdGggdGVtcGZpbGUuVGVtcG9yYXJ5RmlsZSgpIGFzIGJvZHk6CiAgICAgICAgZm9yIG5hbWUsIHZhbHVlIGluIHBheWxvYWQuaXRlbXMoKToKICAgICAgICAgICAgdGV4dCA9IGpzb24uZHVtcHModmFsdWUsIGVuc3VyZV9hc2NpaT1GYWxzZSwgc2VwYXJhdG9ycz0oIiwiLCAiOiIpKSBpZiBpc2luc3RhbmNlKHZhbHVlLCAoZGljdCwgbGlzdCkpIGVsc2Ugc3RyKHZhbHVlKQogICAgICAgICAgICBib2R5LndyaXRlKHNlcGFyYXRvcikKICAgICAgICAgICAgYm9keS53cml0ZShmJ0NvbnRlbnQtRGlzcG9zaXRpb246IGZvcm0tZGF0YTsgbmFtZT0ie25hbWV9IlxyXG5cclxuJy5lbmNvZGUoImFzY2lpIikpCiAgICAgICAgICAgIGJvZHkud3JpdGUodGV4dC5lbmNvZGUoInV0Zi04IikgKyBiIlxyXG4iKQogICAgICAgIGZvciBuYW1lLCB1cmwgaW4gZmlsZXMuaXRlbXMoKToKICAgICAgICAgICAgaW1hZ2UgPSBsb2FkX2VkaXRvcmlhbF9qcGVnKG9wZW5lciwgdXJsLCBwcmVwYXJlX3VudGlsKQogICAgICAgICAgICBib2R5LndyaXRlKHNlcGFyYXRvcikKICAgICAgICAgICAgYm9keS53cml0ZShmJ0NvbnRlbnQtRGlzcG9zaXRpb246IGZvcm0tZGF0YTsgbmFtZT0ie25hbWV9IjsgZmlsZW5hbWU9IntuYW1lfS5qcGciXHJcbicuZW5jb2RlKCJhc2NpaSIpKQogICAgICAgICAgICBib2R5LndyaXRlKGIiQ29udGVudC1UeXBlOiBpbWFnZS9qcGVnXHJcblxyXG4iKQogICAgICAgICAgICBib2R5LndyaXRlKGltYWdlICsgYiJcclxuIikKICAgICAgICBib2R5LndyaXRlKGYiLS17Ym91bmRhcnl9LS1cclxuIi5lbmNvZGUoImFzY2lpIikpCiAgICAgICAgaGVhZGVycyA9IHsKICAgICAgICAgICAgImNvbnRlbnQtdHlwZSI6IGYibXVsdGlwYXJ0L2Zvcm0tZGF0YTsgYm91bmRhcnk9e2JvdW5kYXJ5fSIsCiAgICAgICAgICAgICJjb250ZW50LWxlbmd0aCI6IHN0cihib2R5LnRlbGwoKSksCiAgICAgICAgfQogICAgICAgIGJvZHkuc2VlaygwKQogICAgICAgIHJlcXVlc3QgPSB1cmxsaWIucmVxdWVzdC5SZXF1ZXN0KAogICAgICAgICAgICBmImh0dHBzOi8vYXBpLnRlbGVncmFtLm9yZy9ib3R7Qk9UX1RPS0VOfS97bWV0aG9kfSIsIGRhdGE9Ym9keSwgaGVhZGVycz1oZWFkZXJzLCBtZXRob2Q9IlBPU1QiLAogICAgICAgICkKICAgICAgICB0cnk6CiAgICAgICAgICAgIHdpdGggdXJsbGliLnJlcXVlc3QudXJsb3BlbihyZXF1ZXN0LCB0aW1lb3V0PWVkaXRvcmlhbF90aW1lb3V0KGRlYWRsaW5lKSkgYXMgcmVzcG9uc2U6CiAgICAgICAgICAgICAgICByZXR1cm4ganNvbi5sb2FkKHJlc3BvbnNlKQogICAgICAgIGV4Y2VwdCB1cmxsaWIuZXJyb3IuSFRUUEVycm9yIGFzIGVycm9yOgogICAgICAgICAgICBsb2dfZWRpdG9yaWFsX3VwbG9hZF9yZWplY3Rpb24obWV0aG9kLCBlcnJvcikKICAgICAgICAgICAgcmFpc2UKCgpkZWYgdGVsZWdyYW1fYXBpKG1ldGhvZCwgcGF5bG9hZCwgdGltZW91dD0zMCwgZmlsZXM9Tm9uZSk6CiAgICBpZiBmaWxlczoKICAgICAgICByZXN1bHQgPSBlZGl0b3JpYWxfbXVsdGlwYXJ0X3JlcXVlc3QobWV0aG9kLCBwYXlsb2FkLCBmaWxlcykKICAgIGVsc2U6CiAgICAgICAgcmVzdWx0ID0ganNvbl9yZXF1ZXN0KAogICAgICAgICAgICBmImh0dHBzOi8vYXBpLnRlbGVncmFtLm9yZy9ib3R7Qk9UX1RPS0VOfS97bWV0aG9kfSIsCiAgICAgICAgICAgIHBheWxvYWQsCiAgICAgICAgICAgIHRpbWVvdXQ9dGltZW91dCwKICAgICAgICApCiAgICBpZiBub3QgcmVzdWx0LmdldCgib2siKToKICAgICAgICByYWlzZSBSdW50aW1lRXJyb3IoZiJUZWxlZ3JhbSByZWplY3RlZCB7bWV0aG9kfSIpCiAgICByZXR1cm4gcmVzdWx0CgoKZGVmIGVkaXRvcmlhbF9jaGFubmVsX3JlcXVlc3QocGF5bG9hZCk6CiAgICBpZiBub3QgaXNpbnN0YW5jZShwYXlsb2FkLCBkaWN0KToKICAgICAgICByYWlzZSBWYWx1ZUVycm9yKCJpbnZhbGlkIGNoYW5uZWwgcmVxdWVzdCIpCiAgICBhY3Rpb24gPSBwYXlsb2FkLmdldCgiYWN0aW9uIikKICAgIGlmIGFjdGlvbiA9PSAic3RhdHVzIjoKICAgICAgICBib3QgPSB0ZWxlZ3JhbV9hcGkoImdldE1lIiwge30sIHRpbWVvdXQ9OClbInJlc3VsdCJdCiAgICAgICAgbWVtYmVyID0gdGVsZWdyYW1fYXBpKAogICAgICAgICAgICAiZ2V0Q2hhdE1lbWJlciIsIHsiY2hhdF9pZCI6IEVESVRPUklBTF9DSEFOTkVMLCAidXNlcl9pZCI6IGJvdFsiaWQiXX0sIHRpbWVvdXQ9OAogICAgICAgIClbInJlc3VsdCJdCiAgICAgICAgcmV0dXJuIHsKICAgICAgICAgICAgImJvdCI6IGJvdFsidXNlcm5hbWUiXSwKICAgICAgICAgICAgImNhblBvc3QiOiBtZW1iZXJbInN0YXR1cyJdID09ICJhZG1pbmlzdHJhdG9yIiBhbmQgbWVtYmVyLmdldCgiY2FuX3Bvc3RfbWVzc2FnZXMiKSBpcyBUcnVlLAogICAgICAgICAgICAic2l0ZUxpbmtGb3JtYXR0aW5nIjogVHJ1ZSwKICAgICAgICAgICAgInBob3RvRmlsZVVwbG9hZCI6IFRydWUsCiAgICAgICAgfQoKICAgIHBvc3QgPSBwYXlsb2FkLmdldCgicG9zdCIpCiAgICBpZiBhY3Rpb24gIT0gInB1Ymxpc2giIG9yIG5vdCBpc2luc3RhbmNlKHBvc3QsIGRpY3QpOgogICAgICAgIHJhaXNlIFZhbHVlRXJyb3IoImludmFsaWQgY2hhbm5lbCByZXF1ZXN0IikKICAgIHRleHQgPSBwb3N0LmdldCgidGV4dCIpCiAgICBwaG90b3MgPSBwb3N0LmdldCgicGhvdG9zIikKICAgIGlmIG5vdCBpc2luc3RhbmNlKHBob3RvcywgbGlzdCkgb3IgbGVuKHBob3RvcykgPiAxMCBvciBub3QgaXNpbnN0YW5jZSh0ZXh0LCBzdHIpIG9yIG5vdCB0ZXh0LnN0cmlwKCk6CiAgICAgICAgcmFpc2UgVmFsdWVFcnJvcigiaW52YWxpZCBjaGFubmVsIHBvc3QiKQogICAgaWYgbGVuKHRleHQuZW5jb2RlKCJ1dGYtMTYtbGUiKSkgLy8gMiA+ICgxMDI0IGlmIHBob3RvcyBlbHNlIDQwOTYpOgogICAgICAgIHJhaXNlIFZhbHVlRXJyb3IoImNoYW5uZWwgdGV4dCBpcyB0b28gbG9uZyIpCiAgICBpZiBhbnkobm90IGlzaW5zdGFuY2UocGhvdG8sIHN0cikgb3Igbm90IEVESVRPUklBTF9JTUFHRV9SRS5mdWxsbWF0Y2gocGhvdG8pIG9yICIuLiIgaW4gcGhvdG8uc3BsaXQoIi8iKSBmb3IgcGhvdG8gaW4gcGhvdG9zKToKICAgICAgICByYWlzZSBWYWx1ZUVycm9yKCJpbnZhbGlkIGNoYW5uZWwgcGhvdG8iKQoKICAgIHRleHQsIGVudGl0aWVzID0gZm9ybWF0X2NoYW5uZWxfcG9zdF9saW5rcyh0ZXh0KQogICAgYm9keSA9IHsiY2hhdF9pZCI6IEVESVRPUklBTF9DSEFOTkVMfQogICAgY2FwdGlvbiA9IHsiY2FwdGlvbiI6IHRleHR9CiAgICBpZiBlbnRpdGllczoKICAgICAgICBjYXB0aW9uWyJjYXB0aW9uX2VudGl0aWVzIl0gPSBlbnRpdGllcwogICAgaWYgbm90IHBob3RvczoKICAgICAgICBib2R5LnVwZGF0ZSh0ZXh0PXRleHQsIGxpbmtfcHJldmlld19vcHRpb25zPXsiaXNfZGlzYWJsZWQiOiBUcnVlfSkKICAgICAgICBpZiBlbnRpdGllczoKICAgICAgICAgICAgYm9keVsiZW50aXRpZXMiXSA9IGVudGl0aWVzCiAgICAgICAgcmVzdWx0ID0gdGVsZWdyYW1fYXBpKCJzZW5kTWVzc2FnZSIsIGJvZHksIHRpbWVvdXQ9MjApWyJyZXN1bHQiXQogICAgZWxpZiBsZW4ocGhvdG9zKSA9PSAxOgogICAgICAgIGJvZHkudXBkYXRlKGNhcHRpb24pCiAgICAgICAgcmVzdWx0ID0gdGVsZWdyYW1fYXBpKCJzZW5kUGhvdG8iLCBib2R5LCBmaWxlcz17InBob3RvIjogcGhvdG9zWzBdfSlbInJlc3VsdCJdCiAgICBlbHNlOgogICAgICAgIGZpbGVzID0ge2YicGhvdG97aW5kZXh9IjogcGhvdG8gZm9yIGluZGV4LCBwaG90byBpbiBlbnVtZXJhdGUocGhvdG9zKX0KICAgICAgICBib2R5WyJtZWRpYSJdID0gW3sidHlwZSI6ICJwaG90byIsICJtZWRpYSI6IGYiYXR0YWNoOi8ve25hbWV9In0gZm9yIG5hbWUgaW4gZmlsZXNdCiAgICAgICAgYm9keVsibWVkaWEiXVswXS51cGRhdGUoY2FwdGlvbikKICAgICAgICByZXN1bHQgPSB0ZWxlZ3JhbV9hcGkoInNlbmRNZWRpYUdyb3VwIiwgYm9keSwgZmlsZXM9ZmlsZXMpWyJyZXN1bHQiXVswXQogICAgcmV0dXJuIHsibWVzc2FnZUlkIjogcmVzdWx0WyJtZXNzYWdlX2lkIl19CgoKZGVmIGZvcndhcmRfdXBkYXRlKHVwZGF0ZSk6CiAgICBib2R5ID0ganNvbi5kdW1wcyh1cGRhdGUsIGVuc3VyZV9hc2NpaT1GYWxzZSwgc2VwYXJhdG9ycz0oIiwiLCAiOiIpKS5lbmNvZGUoInV0Zi04IikKICAgIHNpZ25hdHVyZSA9IGhtYWMubmV3KEJPVF9UT0tFTi5lbmNvZGUoInV0Zi04IiksIGJvZHksICJzaGEyNTYiKS5oZXhkaWdlc3QoKQogICAgcmVxdWVzdCA9IHVybGxpYi5yZXF1ZXN0LlJlcXVlc3QoCiAgICAgICAgVVBTVFJFQU1fV0VCSE9PS19VUkwsCiAgICAgICAgZGF0YT1ib2R5LAogICAgICAgIGhlYWRlcnM9ewogICAgICAgICAgICAiY29udGVudC10eXBlIjogImFwcGxpY2F0aW9uL2pzb24iLAogICAgICAgICAgICAieC1haS1kZXRhaWwtcmVsYXktc2lnbmF0dXJlIjogc2lnbmF0dXJlLAogICAgICAgIH0sCiAgICAgICAgbWV0aG9kPSJQT1NUIiwKICAgICkKICAgIHdpdGggdXJsbGliLnJlcXVlc3QudXJsb3BlbihyZXF1ZXN0LCB0aW1lb3V0PTM1KSBhcyByZXNwb25zZToKICAgICAgICByZXBseSA9IGpzb24ubG9hZHMocmVzcG9uc2UucmVhZCgpKQogICAgbWV0aG9kID0gcmVwbHkucG9wKCJtZXRob2QiLCBOb25lKQogICAgaWYgbWV0aG9kOgogICAgICAgIGlmIG1ldGhvZCAhPSAic2VuZE1lc3NhZ2UiOgogICAgICAgICAgICByYWlzZSBSdW50aW1lRXJyb3IoIlVuc3VwcG9ydGVkIHdlYmhvb2sgcmVzcG9uc2UgbWV0aG9kIikKICAgICAgICB0ZWxlZ3JhbV9hcGkobWV0aG9kLCByZXBseSkKCgpkZWYgcG9sbGluZ19sb29wKCk6CiAgICBvZmZzZXQgPSBOb25lCiAgICB3aGlsZSBUcnVlOgogICAgICAgIHRyeToKICAgICAgICAgICAgcGF5bG9hZCA9IHsKICAgICAgICAgICAgICAgICJ0aW1lb3V0IjogNDUsCiAgICAgICAgICAgICAgICAiYWxsb3dlZF91cGRhdGVzIjogWyJtZXNzYWdlIiwgImNoYW5uZWxfcG9zdCIsICJteV9jaGF0X21lbWJlciJdLAogICAgICAgICAgICB9CiAgICAgICAgICAgIGlmIG9mZnNldCBpcyBub3QgTm9uZToKICAgICAgICAgICAgICAgIHBheWxvYWRbIm9mZnNldCJdID0gb2Zmc2V0CiAgICAgICAgICAgIHVwZGF0ZXMgPSB0ZWxlZ3JhbV9hcGkoImdldFVwZGF0ZXMiLCBwYXlsb2FkLCB0aW1lb3V0PTU1KS5nZXQoInJlc3VsdCIsIFtdKQogICAgICAgICAgICBmb3IgdXBkYXRlIGluIHVwZGF0ZXM6CiAgICAgICAgICAgICAgICB1cGRhdGVfaWQgPSB1cGRhdGUuZ2V0KCJ1cGRhdGVfaWQiKQogICAgICAgICAgICAgICAgaWYgbm90IGlzaW5zdGFuY2UodXBkYXRlX2lkLCBpbnQpOgogICAgICAgICAgICAgICAgICAgIGNvbnRpbnVlCiAgICAgICAgICAgICAgICBmb3J3YXJkX3VwZGF0ZSh1cGRhdGUpCiAgICAgICAgICAgICAgICBvZmZzZXQgPSB1cGRhdGVfaWQgKyAxCiAgICAgICAgZXhjZXB0IHVybGxpYi5lcnJvci5IVFRQRXJyb3IgYXMgZXJyb3I6CiAgICAgICAgICAgIGlmIGVycm9yLmNvZGUgPT0gNDA5OgogICAgICAgICAgICAgICAgIyDQkNCy0YLQvtC00LXQv9C70L7QuSDQvNC+0LbQtdGCINC/0L7QstGC0L7RgNC90L4g0LLQutC70Y7Rh9C40YLRjCB3ZWJob29rLiBQb2xsaW5nINGB0LDQvCDQstC10YDQvdGR0YIg0YDQtdC20LjQvC4KICAgICAgICAgICAgICAgIHRyeToKICAgICAgICAgICAgICAgICAgICB0ZWxlZ3JhbV9hcGkoImRlbGV0ZVdlYmhvb2siLCB7ImRyb3BfcGVuZGluZ191cGRhdGVzIjogRmFsc2V9KQogICAgICAgICAgICAgICAgZXhjZXB0IEV4Y2VwdGlvbiBhcyBkZWxldGVfZXJyb3I6CiAgICAgICAgICAgICAgICAgICAgcHJpbnQoZiJkZWxldGUgd2ViaG9vayBlcnJvcjoge3R5cGUoZGVsZXRlX2Vycm9yKS5fX25hbWVfX30iLCBmbHVzaD1UcnVlKQogICAgICAgICAgICBlbHNlOgogICAgICAgICAgICAgICAgcHJpbnQoZiJwb2xsaW5nIEhUVFAgZXJyb3I6IHtlcnJvci5jb2RlfSIsIGZsdXNoPVRydWUpCiAgICAgICAgICAgIHRpbWUuc2xlZXAoMykKICAgICAgICBleGNlcHQgRXhjZXB0aW9uIGFzIGVycm9yOgogICAgICAgICAgICBwcmludChmInBvbGxpbmcgZXJyb3I6IHt0eXBlKGVycm9yKS5fX25hbWVfX306IHtlcnJvcn0iLCBmbHVzaD1UcnVlKQogICAgICAgICAgICB0aW1lLnNsZWVwKDUpCgoKZGVmIHN0YXJ0X3BvbGxpbmcoKToKICAgIGlmIG5vdCBQT0xMSU5HX0VOQUJMRUQ6CiAgICAgICAgcmV0dXJuCiAgICBpZiBub3QgVVBTVFJFQU1fV0VCSE9PS19VUkwuc3RhcnRzd2l0aCgiaHR0cHM6Ly8iKToKICAgICAgICByYWlzZSBTeXN0ZW1FeGl0KCJURUxFR1JBTV9VUFNUUkVBTV9XRUJIT09LX1VSTCBtdXN0IGJlIGFuIGh0dHBzIFVSTCIpCiAgICB0ZWxlZ3JhbV9hcGkoImRlbGV0ZVdlYmhvb2siLCB7ImRyb3BfcGVuZGluZ191cGRhdGVzIjogRmFsc2V9KQogICAgcHJpbnQoZiJUZWxlZ3JhbSBwb2xsaW5nIGVuYWJsZWQ7IHVwc3RyZWFtPXtVUFNUUkVBTV9XRUJIT09LX1VSTH0iLCBmbHVzaD1UcnVlKQogICAgdGhyZWFkaW5nLlRocmVhZCh0YXJnZXQ9cG9sbGluZ19sb29wLCBuYW1lPSJ0ZWxlZ3JhbS1wb2xsaW5nIiwgZGFlbW9uPVRydWUpLnN0YXJ0KCkKCgpjbGFzcyBIYW5kbGVyKEJhc2VIVFRQUmVxdWVzdEhhbmRsZXIpOgogICAgc2VydmVyX3ZlcnNpb24gPSAiQUktRGV0YWlsLVRlbGVncmFtLVJlbGF5LzEuMCIKCiAgICBkZWYgbG9nX21lc3NhZ2Uoc2VsZiwgZm10LCAqYXJncyk6CiAgICAgICAgIyDQndC1INC70L7Qs9C40YDRg9C10LwgYm9keTog0LIg0YHQvtC+0LHRidC10L3QuNC4INC80L7Qs9GD0YIg0LHRi9GC0Ywg0L/QtdGA0YHQvtC90LDQu9GM0L3Ri9C1INC00LDQvdC90YvQtSDQu9C40LTQsC4KICAgICAgICBwcmludChmIntzZWxmLmFkZHJlc3Nfc3RyaW5nKCl9IHtmbXQgJSBhcmdzfSIsIGZsdXNoPVRydWUpCgogICAgZGVmIHJlcGx5KHNlbGYsIHN0YXR1cywgcGF5bG9hZCk6CiAgICAgICAgYm9keSA9IGpzb24uZHVtcHMocGF5bG9hZCwgZW5zdXJlX2FzY2lpPUZhbHNlKS5lbmNvZGUoInV0Zi04IikKICAgICAgICBzZWxmLnNlbmRfcmVzcG9uc2Uoc3RhdHVzKQogICAgICAgIHNlbGYuc2VuZF9oZWFkZXIoImNvbnRlbnQtdHlwZSIsICJhcHBsaWNhdGlvbi9qc29uOyBjaGFyc2V0PXV0Zi04IikKICAgICAgICBzZWxmLnNlbmRfaGVhZGVyKCJjb250ZW50LWxlbmd0aCIsIHN0cihsZW4oYm9keSkpKQogICAgICAgIHNlbGYuZW5kX2hlYWRlcnMoKQogICAgICAgIHNlbGYud2ZpbGUud3JpdGUoYm9keSkKCiAgICBkZWYgZG9fR0VUKHNlbGYpOgogICAgICAgIGlmIHNlbGYucGF0aCA9PSAiL2hlYWx0aCI6CiAgICAgICAgICAgIHNlbGYucmVwbHkoMjAwLCB7Im9rIjogVHJ1ZX0pCiAgICAgICAgZWxzZToKICAgICAgICAgICAgc2VsZi5yZXBseSg0MDQsIHsib2siOiBGYWxzZX0pCgogICAgZGVmIGRvX1BPU1Qoc2VsZik6CiAgICAgICAgaWYgc2VsZi5wYXRoIG5vdCBpbiB7Ii9zZW5kIiwgIi9jaGFubmVsIn06CiAgICAgICAgICAgIHNlbGYucmVwbHkoNDA0LCB7Im9rIjogRmFsc2V9KQogICAgICAgICAgICByZXR1cm4KICAgICAgICByZWNlaXZlZCA9IHNlbGYuaGVhZGVycy5nZXQoImF1dGhvcml6YXRpb24iLCAiIikKICAgICAgICBleHBlY3RlZCA9IGYiQmVhcmVyIHtSRUxBWV9TRUNSRVR9IgogICAgICAgIGxvY2FsX2NoYW5uZWwgPSBzZWxmLmNsaWVudF9hZGRyZXNzWzBdIGluIHsiMTI3LjAuMC4xIiwgIjo6MSJ9CiAgICAgICAgaWYgc2VsZi5wYXRoID09ICIvY2hhbm5lbCIgYW5kIG5vdCBSRUxBWV9TRUNSRVQgYW5kIG5vdCBsb2NhbF9jaGFubmVsOgogICAgICAgICAgICBzZWxmLnJlcGx5KDQwMSwgeyJvayI6IEZhbHNlLCAiZXJyb3IiOiAidW5hdXRob3JpemVkIn0pCiAgICAgICAgICAgIHJldHVybgogICAgICAgIGlmIFJFTEFZX1NFQ1JFVCBhbmQgbm90IGhtYWMuY29tcGFyZV9kaWdlc3QocmVjZWl2ZWQsIGV4cGVjdGVkKToKICAgICAgICAgICAgc2VsZi5yZXBseSg0MDEsIHsib2siOiBGYWxzZSwgImVycm9yIjogInVuYXV0aG9yaXplZCJ9KQogICAgICAgICAgICByZXR1cm4KICAgICAgICB0cnk6CiAgICAgICAgICAgIGxlbmd0aCA9IGludChzZWxmLmhlYWRlcnMuZ2V0KCJjb250ZW50LWxlbmd0aCIsICIwIikpCiAgICAgICAgICAgIGlmIGxlbmd0aCA8IDIgb3IgbGVuZ3RoID4gMzI3Njg6CiAgICAgICAgICAgICAgICByYWlzZSBWYWx1ZUVycm9yKCJpbnZhbGlkIGNvbnRlbnQgbGVuZ3RoIikKICAgICAgICAgICAgcGF5bG9hZCA9IGpzb24ubG9hZHMoc2VsZi5yZmlsZS5yZWFkKGxlbmd0aCkpCiAgICAgICAgICAgIGlmIHNlbGYucGF0aCA9PSAiL2NoYW5uZWwiOgogICAgICAgICAgICAgICAgc2VsZi5yZXBseSgyMDAsIHsib2siOiBUcnVlLCAicmVzdWx0IjogZWRpdG9yaWFsX2NoYW5uZWxfcmVxdWVzdChwYXlsb2FkKX0pCiAgICAgICAgICAgICAgICByZXR1cm4KICAgICAgICAgICAgY2hhdF9pZCA9IHN0cihwYXlsb2FkWyJjaGF0X2lkIl0pLnN0cmlwKCkKICAgICAgICAgICAgdGV4dCA9IHN0cihwYXlsb2FkWyJ0ZXh0Il0pCiAgICAgICAgICAgIGlmIG5vdCBDSEFUX0lEX1JFLmZ1bGxtYXRjaChjaGF0X2lkKSBvciBub3QgdGV4dCBvciBsZW4odGV4dCkgPiA0MDk2OgogICAgICAgICAgICAgICAgcmFpc2UgVmFsdWVFcnJvcigiaW52YWxpZCBUZWxlZ3JhbSBwYXlsb2FkIikKICAgICAgICAgICAgdGVsZWdyYW1fYm9keSA9IGpzb24uZHVtcHMoewogICAgICAgICAgICAgICAgImNoYXRfaWQiOiBjaGF0X2lkLAogICAgICAgICAgICAgICAgInRleHQiOiB0ZXh0LAogICAgICAgICAgICAgICAgInBhcnNlX21vZGUiOiAiSFRNTCIsCiAgICAgICAgICAgICAgICAiZGlzYWJsZV93ZWJfcGFnZV9wcmV2aWV3IjogVHJ1ZSwKICAgICAgICAgICAgfSkuZW5jb2RlKCJ1dGYtOCIpCiAgICAgICAgICAgIHJlc3VsdCA9IHRlbGVncmFtX2FwaSgic2VuZE1lc3NhZ2UiLCBqc29uLmxvYWRzKHRlbGVncmFtX2JvZHkpLCB0aW1lb3V0PTIwKQogICAgICAgICAgICBpZiBub3QgcmVzdWx0LmdldCgib2siKToKICAgICAgICAgICAgICAgIHJhaXNlIFJ1bnRpbWVFcnJvcigiVGVsZWdyYW0gcmVqZWN0ZWQgdGhlIG1lc3NhZ2UiKQogICAgICAgICAgICBzZWxmLnJlcGx5KDIwMCwgeyJvayI6IFRydWV9KQogICAgICAgIGV4Y2VwdCAoVmFsdWVFcnJvciwgS2V5RXJyb3IsIGpzb24uSlNPTkRlY29kZUVycm9yKSBhcyBlcnJvcjoKICAgICAgICAgICAgc2VsZi5yZXBseSg0MDAsIHsib2siOiBGYWxzZSwgImVycm9yIjogc3RyKGVycm9yKX0pCiAgICAgICAgZXhjZXB0IHVybGxpYi5lcnJvci5IVFRQRXJyb3IgYXMgZXJyb3I6CiAgICAgICAgICAgICMg0J3QtSDQstC+0LfQstGA0LDRidCw0LXQvCBib2R5IFRlbGVncmFtOiDQvtC9INC80L7QttC10YIg0YHQvtC00LXRgNC20LDRgtGMINC70LjRiNC90LjQtSDQtNC10YLQsNC70LguCiAgICAgICAgICAgIHNlbGYucmVwbHkoNTAyLCB7Im9rIjogRmFsc2UsICJlcnJvciI6IGYidGVsZWdyYW1faHR0cF97ZXJyb3IuY29kZX0ifSkKICAgICAgICBleGNlcHQgRXhjZXB0aW9uIGFzIGVycm9yOgogICAgICAgICAgICBwcmludChmInJlbGF5IGVycm9yOiB7dHlwZShlcnJvcikuX19uYW1lX199OiB7ZXJyb3J9IiwgZmx1c2g9VHJ1ZSkKICAgICAgICAgICAgc2VsZi5yZXBseSg1MDIsIHsib2siOiBGYWxzZSwgImVycm9yIjogInRlbGVncmFtX3VuYXZhaWxhYmxlIn0pCgoKaWYgX19uYW1lX18gPT0gIl9fbWFpbl9fIjoKICAgIGlmIG5vdCBCT1RfVE9LRU46CiAgICAgICAgcmFpc2UgU3lzdGVtRXhpdCgiVEVMRUdSQU1fQk9UX1RPS0VOIGlzIHJlcXVpcmVkIikKICAgIHN0YXJ0X3BvbGxpbmcoKQogICAgcHJpbnQoZiJUZWxlZ3JhbSByZWxheSBsaXN0ZW5pbmcgb24ge0xJU1RFTl9IT1NUfTp7TElTVEVOX1BPUlR9IiwgZmx1c2g9VHJ1ZSkKICAgIFRocmVhZGluZ0hUVFBTZXJ2ZXIoKExJU1RFTl9IT1NULCBMSVNURU5fUE9SVCksIEhhbmRsZXIpLnNlcnZlX2ZvcmV2ZXIoKQo=
+          GITHUB_RELAY_SOURCE
+          [ "$(sha256sum "$candidate" | awk '{print $1}')" = 14d3eadadf7af9bd9ff751f0a3f82ef295c5731ff9c2c7fafb76cc51007d63fc ]
+          TELEGRAM_BOT_TOKEN=0:offline PYTHONDONTWRITEBYTECODE=1 /usr/bin/python3 - "$candidate" <<'PYTHON'
+          import runpy
+          import sys
+
+          release = runpy.run_path(sys.argv[1])
+          handler = release["editorial_channel_request"]
+          calls = []
+          def fake_telegram(method, payload, timeout=30, files=None):
+              calls.append((method, payload, files))
+              return {"result": [{"message_id": 42}]}
+          handler.__globals__["telegram_api"] = fake_telegram
+          url = "https://ai-detail.ru/editor?utm_source=telegram&utm_medium=post"
+          label = "Примерить на своей машине"
+          images = ["https://ai-detail.ru/catalog/test.webp", "https://ai-detail.ru/gta6/test.webp"]
+          handler({"action": "publish", "post": {"text": "🚗\n" + label + " → " + url, "photos": images}})
+          method, body, files = calls.pop()
+          assert method == "sendMediaGroup"
+          assert list(files.values()) == images
+          assert [item["media"] for item in body["media"]] == ["attach://photo0", "attach://photo1"]
+          assert body["media"][0]["caption_entities"] == [
+              {"type": "text_link", "offset": 3, "length": len(label), "url": url}
+          ]
+          print("The target Python verified the prepared album and its caption links without publishing.")
+          PYTHON
+
+          [ "$(date -u +%s)" -lt 1796571628 ]
+          chmod 755 "$candidate"
+          changed=1
+          mv -fT -- "$candidate" "$script"
+          systemctl restart "$unit"
+          health
+          live_pid=$(systemctl show "$unit" -p MainPID --value)
+          [ "$live_pid" -gt 0 ]
+          python3 - "$live_pid" <<'PYTHON'
+          import json
+          import pathlib
+          import sys
+          import urllib.request
+
+          raw = pathlib.Path("/proc", sys.argv[1], "environ").read_bytes()
+          env = dict(item.decode().split("=", 1) for item in raw.split(b"\0") if b"=" in item)
+          if env.get("TELEGRAM_POLLING_ENABLED") != "1":
+              raise SystemExit("Polling is not enabled in the updated relay")
+          request = urllib.request.Request(
+              "http://127.0.0.1:3101/channel",
+              data=b'{"action":"status"}',
+              headers={
+                  "content-type": "application/json",
+                  "authorization": "Bearer " + env["TELEGRAM_RELAY_SECRET"],
+              },
+          )
+          try:
+              with urllib.request.urlopen(request, timeout=20) as response:
+                  result = json.load(response)["result"]
+          except (OSError, KeyError, ValueError):
+              raise SystemExit("The updated relay did not return its channel capabilities") from None
+          if result.get("bot", "").casefold() != "ai_detailbot" or not result.get("canPost") or not result.get("siteLinkFormatting") or not result.get("photoFileUpload"):
+              raise SystemExit("The updated relay did not confirm the expected bot, channel rights, and link formatting")
+          print("Live relay: canPost=true, siteLinkFormatting=true, photoFileUpload=true, polling enabled.")
+          PYTHON
+          systemctl is-active --quiet "$unit"
+          [ "$(ss -H -ltn 'sport = :3101' | awk '{print $4}')" = "127.0.0.1:3101" ]
+          systemctl is-active --quiet pdmb-bot.service
+          [ "$(systemctl show pdmb-bot.service -p MainPID --value)" = "$pdmb_pid" ]
+          echo "pdmb-bot.service retained its original PID."
+          REMOTE
